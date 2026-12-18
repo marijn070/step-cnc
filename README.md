@@ -17,18 +17,22 @@ uv run --python 3.13 --script step_cnc.py assembly.step
 uv run --python 3.13 --script step_cnc.py assembly.zip --out manufacturing.zip
 ```
 
-The first command prints a preview. The second writes DXFs grouped by measured thickness, such as `18 mm/CAB-042.dxf`. The manifest records thickness and contour counts. An assembly STEP also supplies instance quantities. A ZIP of individual STEP files supplies source filenames and leaves quantities unset.
+The first command prints a preview. The second writes DXFs grouped by measured thickness, such as `18 mm/CAB-042.dxf`, next to a `parts.csv` cutting list and a `manifest.json`. The cutting list gives each part its quantity, thickness and DXF path, so the shop has the counts without the folder names. Quantities come from the instance count in an assembly STEP, and from the number of exported files per part in a ZIP, which Onshape writes one per instance.
 
 If two selected STEP definitions or ZIP entries would get the same filename, give them unique names in Onshape or use `--suffix-duplicates` to keep both outputs. A suffix identifies an exported file and does not indicate how many copies to make.
 
-| Layer | Geometry |
-|---|---|
-| `CUT_OUTSIDE` | Outside profile |
-| `CUT_INSIDE` | Openings all the way through the panel |
-| `POCKET_6MM` | Example flat-bottom pocket, 6 mm from the machining face |
-| `POCKET_OPEN_8MM` | Example 8 mm-deep pocket with a boundary that meets the outside profile |
+| Layer | Color | Geometry |
+|---|---|---|
+| `CUT_OUTSIDE` | Yellow | Outside profile |
+| `CUT_INSIDE` | Green | Openings all the way through the panel |
+| `POCKET_6MM` | - | Example flat-bottom pocket, 6 mm from the machining face |
+| `POCKET_OPEN_8MM` | - | Example 8 mm-deep pocket that runs out to the outside profile |
 
-The converter handles flat, single-solid panels with straight through-cuts and constant-depth pockets from one face. The drawing is oriented as seen from the pocket entry face. An edge-open pocket is drawn as a closed footprint that shares an edge with the outside profile. In CAM, assign its depth and set the cutter to clear through the open edge. DXF layers describe geometry and depth. Your CAM setup supplies tools and toolpaths.
+Layer colors are written as both an AutoCAD Color Index and a true color, so CAM software reading either form shows the same color. Use `--outside-color` and `--inside-color` to pick others, or `none` to leave a layer at the viewer default.
+
+The converter handles flat, single-solid panels with straight through-cuts and constant-depth pockets from one face. The drawing is oriented as seen from the pocket entry face. DXF layers describe geometry and depth. Your CAM setup supplies tools and toolpaths.
+
+A pocket that runs out to a panel edge keeps its walls going 5 mm past that edge, so the cutter leaves the material instead of stopping in it and leaving the cut unfinished. The footprint stays closed, and inside the panel it keeps its exact shape. Use `--pocket-overrun` for another distance, or `0` to end the footprint at the edge.
 
 The converter stops before writing the ZIP if a selected part needs geometry review. Use Onshape's native flat-pattern DXF for sheet metal.
 
