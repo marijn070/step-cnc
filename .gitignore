@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+*.step
+*.stp
+*.dxf
+*.zip
