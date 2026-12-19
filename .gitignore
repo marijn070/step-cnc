@@ -1,6 +1,8 @@
 __pycache__/
+.ruff_cache/
 .venv/
 *.step
 *.stp
 *.dxf
 *.zip
+result.json
