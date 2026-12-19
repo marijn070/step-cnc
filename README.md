@@ -17,7 +17,21 @@ uv run --python 3.13 --script step_cnc.py assembly.step
 uv run --python 3.13 --script step_cnc.py assembly.zip --out manufacturing.zip
 ```
 
-The first command prints a preview. The second writes DXFs grouped by measured thickness, such as `18 mm/CAB-042.dxf`, next to a `parts.csv` cutting list and a `manifest.json`. The cutting list gives each part its quantity, thickness and DXF path, so the shop has the counts without the folder names. Quantities come from the instance count in an assembly STEP, and from the number of exported files per part in a ZIP, which Onshape writes one per instance.
+The first command prints a preview. The second writes DXFs grouped by measured thickness, such as `18 mm/CAB-042.dxf`, next to a `parts.csv` cutting list, a `parts.svg` overview sheet and a `manifest.json`:
+
+```
+manufacturing.zip
+├── manifest.json
+├── parts.csv
+├── parts.svg
+└── 18 mm/
+    ├── CAB-042.dxf
+    └── ...
+```
+
+The cutting list gives each part its quantity, thickness and DXF path, so the shop has the counts without the folder names. Quantities come from the instance count in an assembly STEP, and from the number of exported files per part in a ZIP, which Onshape writes one per instance.
+
+`parts.svg` is one page showing every part in the same order as the cutting list, drawn to a single scale so the sizes compare, and labelled with name, quantity, thickness and the size of the panel itself. It carries the layer colors, so it is drawn on the dark background those colors are meant for. Open it in a browser or any CAD program; `--no-sheet` leaves it out. For a PNG to paste into a message, run `rsvg-convert -w 1860 parts.svg -o parts.png`.
 
 If two selected STEP definitions or ZIP entries would get the same filename, give them unique names in Onshape or use `--suffix-duplicates` to keep both outputs. A suffix identifies an exported file and does not indicate how many copies to make.
 

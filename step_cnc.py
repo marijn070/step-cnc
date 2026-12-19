@@ -7,14 +7,28 @@
 import argparse
 import csv
 import json
+import math
 import re
 from dataclasses import dataclass
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from build123d import ExportDXF, Face, GeomType, Plane, Pos, Shape, Unit, Vector, extrude
+from build123d import (
+    ExportDXF,
+    ExportSVG,
+    Face,
+    GeomType,
+    Plane,
+    Pos,
+    Shape,
+    Unit,
+    Vector,
+    extrude,
+)
 from OCP.collections import Sequence_TDF_Label
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPCAFControl import STEPCAFControl_Reader
@@ -41,6 +55,22 @@ COLORS = {
     "white": (7, 0xFFFFFF),
     "none": None,
 }
+SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+# The overview sheet, in pixels at its natural size. It carries the layer
+# colors, so it is drawn on the dark background those colors are meant for.
+SHEET_WIDTH = 1860
+SHEET_MARGIN = 54
+SHEET_GAP = 34
+SHEET_HEAD = 108
+SHEET_LABEL = 62
+SHEET_COLUMNS = 3
+SHEET_ROW_HEIGHT = 0.72  # of a column, at most
+SHEET_STROKE = 1.5  # px
+SHEET_BACKGROUND = "#131313"
+SHEET_TEXT = "#e8e8e8"
+SHEET_MUTED = "#8a8a8a"
+SHEET_POCKET = "#FF5FC8"  # pockets carry no DXF color of their own
+SHEET_PLAIN = "#CFCFCF"
 
 
 @dataclass
@@ -310,12 +340,131 @@ def add_layer(exporter, name, color):
         exporter._document.layers.get(name).dxf.color = color[0]
 
 
+def listing_order(entry):
+    """How the parts list and the overview sheet are both sorted."""
+    return entry["thickness_mm"], entry["file"]
+
+
+def sheet_color(layer, colors):
+    """The color a layer is drawn in on the overview sheet."""
+    color = colors.get(layer)
+    if color is not None:
+        return f"#{color[1]:06X}"
+    return SHEET_POCKET if layer.startswith("POCKET") else SHEET_PLAIN
+
+
+def extent(wires):
+    """The box (left, bottom, right, top) the wires occupy, in millimetres."""
+    boxes = [wire.bounding_box() for wire in wires]
+    return (
+        min(box.min.X for box in boxes),
+        min(box.min.Y for box in boxes),
+        max(box.max.X for box in boxes),
+        max(box.max.Y for box in boxes),
+    )
+
+
+def part_drawing(layers, colors, line_weight):
+    """One part's contours as an SVG group, in millimetres with Y pointing up."""
+    exporter = ExportSVG(unit=Unit.MM, margin=0, fit_to_stroke=False)
+    for name, wires in layers.items():
+        exporter.add_layer(name, line_color=sheet_color(name, colors), line_weight=line_weight)
+        exporter.add_shape(wires, layer=name)
+    buffer = BytesIO()
+    exporter.write(buffer)
+    group = ElementTree.fromstring(buffer.getvalue()).find(f"{{{SVG_NAMESPACE}}}g")
+    return ElementTree.tostring(group, encoding="unicode")
+
+
+def parts_sheet(parts, colors, title):
+    """One page of every part, drawn to a single scale and labelled.
+
+    Drawn to one scale so that the parts can be compared, and labelled with the
+    size of the panel itself, which the overrun of an edge-open pocket reaches
+    past.
+    """
+    parts = sorted(parts, key=lambda part: listing_order(part[0]))
+    boxes = [
+        (
+            extent([wire for wires in layers.values() for wire in wires]),
+            extent(layers["CUT_OUTSIDE"]),
+        )
+        for _, layers in parts
+    ]
+    widest = max(drawn[2] - drawn[0] for drawn, _ in boxes)
+    tallest = max(drawn[3] - drawn[1] for drawn, _ in boxes)
+    column_width = (
+        SHEET_WIDTH - 2 * SHEET_MARGIN - (SHEET_COLUMNS - 1) * SHEET_GAP
+    ) / SHEET_COLUMNS
+    scale = min(column_width / widest, column_width * SHEET_ROW_HEIGHT / tallest)
+    cell_height = tallest * scale + SHEET_LABEL
+    rows = math.ceil(len(parts) / SHEET_COLUMNS)
+    height = SHEET_HEAD + rows * cell_height + (rows - 1) * SHEET_GAP + SHEET_MARGIN
+    panels = sum(entry["quantity"] for entry, _ in parts)
+
+    out = [
+        (
+            f'<svg xmlns="{SVG_NAMESPACE}" width="{SHEET_WIDTH}" height="{height:.0f}" '
+            f'viewBox="0 0 {SHEET_WIDTH} {height:.0f}" '
+            'font-family="Inter, Helvetica, Arial, sans-serif">'
+        ),
+        f'<rect width="100%" height="100%" fill="{SHEET_BACKGROUND}"/>',
+        (
+            f'<text x="{SHEET_MARGIN}" y="56" fill="{SHEET_TEXT}" font-size="34" '
+            f'font-weight="600">{escape(title)}</text>'
+        ),
+        (
+            f'<text x="{SHEET_MARGIN}" y="84" fill="{SHEET_MUTED}" font-size="19">'
+            f"{len(parts)} parts, {panels} panels</text>"
+        ),
+    ]
+    key = SHEET_WIDTH - SHEET_MARGIN - 330
+    for name, layer in (
+        ("Outside", "CUT_OUTSIDE"),
+        ("Through", "CUT_INSIDE"),
+        ("Pocket", "POCKET"),
+    ):
+        out.append(
+            f'<line x1="{key}" y1="70" x2="{key + 26}" y2="70" '
+            f'stroke="{sheet_color(layer, colors)}" stroke-width="3"/>'
+            f'<text x="{key + 34}" y="76" fill="{SHEET_MUTED}" font-size="18">{name}</text>'
+        )
+        key += 110
+
+    for index, ((entry, layers), (drawn, panel)) in enumerate(zip(parts, boxes)):
+        column, row = index % SHEET_COLUMNS, index // SHEET_COLUMNS
+        left = SHEET_MARGIN + column * (column_width + SHEET_GAP)
+        top = SHEET_HEAD + row * (cell_height + SHEET_GAP)
+        # Center the part in its cell, and sit every row of parts on one line.
+        x = left + (column_width - (drawn[2] - drawn[0]) * scale) / 2
+        y = top + (tallest - (drawn[3] - drawn[1])) * scale / 2
+        out.append(
+            f'<g transform="translate({x - drawn[0] * scale:.3f} '
+            f'{y + drawn[3] * scale:.3f}) scale({scale:.6f})">'
+            + part_drawing(layers, colors, SHEET_STROKE / scale)
+            + "</g>"
+        )
+        middle = left + column_width / 2
+        base = top + tallest * scale
+        out.append(
+            f'<text x="{middle:.1f}" y="{base + 34:.1f}" fill="{SHEET_TEXT}" '
+            f'font-size="22" font-weight="600" text-anchor="middle">'
+            f"{escape(Path(entry['file']).stem)}</text>"
+            f'<text x="{middle:.1f}" y="{base + 56:.1f}" fill="{SHEET_MUTED}" '
+            f'font-size="18" text-anchor="middle">{entry["quantity"]}x &#183; '
+            f"{entry['thickness_mm']:g} mm &#183; {panel[2] - panel[0]:.0f} "
+            f"&#215; {panel[3] - panel[1]:.0f} mm</text>"
+        )
+    out.append("</svg>")
+    return "\n".join(out)
+
+
 def parts_csv(manifest):
     """A cutting list for the machine shop: one row per part, with its count."""
     buffer = StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Part", "Quantity", "Thickness (mm)", "File"])
-    for part in sorted(manifest, key=lambda part: (part["thickness_mm"], part["file"])):
+    for part in sorted(manifest, key=listing_order):
         writer.writerow(
             [
                 part["name"],
@@ -349,6 +498,11 @@ def main():
         help="Color of the CUT_INSIDE layer of through-cuts. Default: %(default)s",
     )
     parser.add_argument(
+        "--no-sheet",
+        action="store_true",
+        help="Leave out parts.svg, the overview sheet of every part in the output.",
+    )
+    parser.add_argument(
         "--pocket-overrun",
         type=float,
         default=POCKET_OVERRUN,
@@ -368,6 +522,7 @@ def main():
         files = {}
         used_names = set()
         manifest = []
+        drawings = []
         for panel, source in input_panels(args.step):
             try:
                 layers, thickness = panel_layers(panel.solid, args.pocket_overrun)
@@ -397,6 +552,7 @@ def main():
             if source is not None:
                 manifest[-1]["source"] = source
             if args.out:
+                drawings.append((manifest[-1], layers))
                 exporter = ExportDXF(unit=Unit.MM)
                 for name, wires in layers.items():
                     add_layer(exporter, name, colors.get(name))
@@ -411,6 +567,10 @@ def main():
             with ZipFile(args.out, "x", ZIP_DEFLATED) as archive:
                 archive.writestr("manifest.json", report + "\n")
                 archive.writestr("parts.csv", parts_csv(manifest))
+                if not args.no_sheet:
+                    archive.writestr(
+                        "parts.svg", parts_sheet(drawings, colors, args.out.stem) + "\n"
+                    )
                 for filename, contents in files.items():
                     archive.writestr(filename, contents)
         print(report)
