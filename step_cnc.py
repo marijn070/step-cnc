@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["build123d==0.14.0"]
+# dependencies = ["build123d==0.14.0", "ezdxf==1.4.5"]
 # ///
 """Convert CNC-tagged panels from a STEP file or STEP ZIP to layered DXFs."""
 
@@ -17,8 +17,8 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
+import ezdxf
 from build123d import (
-    ExportDXF,
     ExportSVG,
     Face,
     GeomType,
@@ -29,7 +29,10 @@ from build123d import (
     Vector,
     extrude,
 )
+from ezdxf.units import MM
+from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.collections import Sequence_TDF_Label
+from OCP.GCPnts import GCPnts_QuasiUniformDeflection
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPCAFControl import STEPCAFControl_Reader
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
@@ -41,9 +44,20 @@ from OCP.XCAFDoc import XCAFDoc_DocumentTool
 LINEAR_TOLERANCE = 0.0001  # mm
 VOLUME_TOLERANCE = 0.001  # mm³
 POCKET_OVERRUN = 5.0  # mm past the panel edge
-OUTSIDE_COLOR = "yellow"
-INSIDE_COLOR = "green"
-# Layer colors, as an AutoCAD Color Index and the matching true color. Writing
+DRILL_DIAMETER = 20.0  # mm, the largest hole the shop drills rather than mills
+TEXT_HEIGHT = 40.0  # mm
+DXF_VERSION = "AC1032"  # R2018, the newest DXF release
+CURVE_DEFLECTION = 0.01  # mm a flattened curve may stray from the real one
+CONTOUR_GAP = 0.01  # mm, the widest gap modelling leaves between two edges
+MTEXT_TOP_LEFT = 1  # MTEXT attachment point
+# The machine shop's layer colors: green outside, yellow through, orange
+# pockets, magenta drilling, red notes.
+EXTERNAL_COLOR = "green"
+INTERNAL_COLOR = "yellow"
+POCKET_COLOR = "orange"
+DRILL_COLOR = "magenta"
+ANNOTATION_COLOR = "red"
+# Each color as an AutoCAD Color Index and the matching true color. Writing
 # both means CAM software that reads either form shows the same color.
 COLORS = {
     "red": (1, 0xFF0000),
@@ -53,6 +67,7 @@ COLORS = {
     "blue": (5, 0x0000FF),
     "magenta": (6, 0xFF00FF),
     "white": (7, 0xFFFFFF),
+    "orange": (30, 0xFF7F00),
     "none": None,
 }
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
@@ -64,6 +79,7 @@ SHEET_GAP = 34
 SHEET_HEAD = 108
 SHEET_LABEL = 62
 SHEET_COLUMNS = 3
+SHEET_KEY_STEP = 150  # px between the entries of the legend
 SHEET_ROW_HEIGHT = 0.72  # of a column, at most
 SHEET_STROKE = 1.5  # px
 SHEET_BACKGROUND = "#131313"
@@ -263,10 +279,21 @@ def extend_past_edge(boundary, outline, edges, distance):
     faces = footprint.fuse(*skirts).clean().faces()
     if len(faces) != 1:
         raise ValueError("geometry needs review: pocket overrun splits the footprint")
-    return faces[0].outer_wire()
+    # Fusing leaves a sliver where the skirt meets the footprint, and a
+    # zero-length edge is something no CAM program should have to read.
+    return faces[0].outer_wire().fix_degenerate_edges(LINEAR_TOLERANCE)
 
 
-def panel_layers(solid, overrun=POCKET_OVERRUN):
+def is_drilled(boundary, diameter):
+    """Is this opening a round hole small enough for the shop to drill?"""
+    if diameter <= 0 or any(edge.geom_type != GeomType.CIRCLE for edge in boundary.edges()):
+        return False
+    bounds = boundary.bounding_box()
+    width, height = bounds.size.X, bounds.size.Y
+    return abs(width - height) <= LINEAR_TOLERANCE and width <= diameter
+
+
+def panel_layers(solid, overrun=POCKET_OVERRUN, drill=DRILL_DIAMETER):
     """Classify straight through-cuts and flat-bottom pockets from one side."""
     planes = sorted(solid.faces().filter_by(GeomType.PLANE), key=lambda face: -face.area)
     if not planes:
@@ -283,7 +310,7 @@ def panel_layers(solid, overrun=POCKET_OVERRUN):
         if sum(piece.volume for piece in local.cut(stock).solids()) > VOLUME_TOLERANCE:
             continue
 
-        layers = {"CUT_OUTSIDE": [wire_at_zero(outline)]}
+        layers = {"EXTERNAL": [wire_at_zero(outline)]}
         pocket_sides = set()
         for void in stock.cut(local).solids():
             cut = cut_opening(void, thickness)
@@ -291,10 +318,10 @@ def panel_layers(solid, overrun=POCKET_OVERRUN):
                 break
             opening, depth, pocket_side = cut
             boundary = wire_at_zero(opening.outer_wire())
-            layer = "CUT_INSIDE"
+            layer = "DRILL" if is_drilled(boundary, drill) else "INTERNAL"
             if pocket_side is not None:
                 pocket_sides.add(pocket_side)
-                outline_wire = layers["CUT_OUTSIDE"][0]
+                outline_wire = layers["EXTERNAL"][0]
                 edges = open_edges(boundary, outline_wire)
                 if edges and overrun > 0:
                     boundary = extend_past_edge(boundary, outline_wire, edges, overrun)
@@ -313,7 +340,7 @@ def panel_layers(solid, overrun=POCKET_OVERRUN):
                     name: [backside.to_local_coords(wire) for wire in wires]
                     for name, wires in layers.items()
                 }
-            corner = layers["CUT_OUTSIDE"][0].bounding_box().min
+            corner = layers["EXTERNAL"][0].bounding_box().min
             offset = Pos(-corner.X, -corner.Y)
             return {
                 name: [offset * wire for wire in wires] for name, wires in layers.items()
@@ -331,13 +358,126 @@ def filename_stem(label):
     return safe
 
 
-def add_layer(exporter, name, color):
+def layer_color(layer, colors):
+    """The color of a layer, by the kind of cut it holds."""
+    for kind, color in colors.items():
+        if layer.startswith(kind):
+            return color
+    return None
+
+
+def add_layer(document, name, color):
     """Add a DXF layer, colored for both true-color and index-color readers."""
-    exporter.add_layer(name, color=None if color is None else color[1])
+    layer = document.layers.add(name)
     if color is not None:
-        # The exporter writes the true color only, which software older than
-        # DXF R2004 ignores in favour of the color index.
-        exporter._document.layers.get(name).dxf.color = color[0]
+        index, true_color = color
+        # Writing both means software that reads either form shows the same
+        # color: anything older than DXF R2004 only knows the color index.
+        layer.color = index
+        layer.rgb = (true_color >> 16 & 0xFF, true_color >> 8 & 0xFF, true_color & 0xFF)
+
+
+def bulge(edge):
+    """How far an arc bows out of its chord, the way DXF measures it."""
+    start, middle, end = edge @ 0, edge @ 0.5, edge @ 1
+    chord, bow = end - start, middle - start
+    span = chord.X**2 + chord.Y**2
+    if span <= LINEAR_TOLERANCE**2:
+        raise ValueError("geometry needs review: an arc ends where it begins")
+    return 2 * (bow.X * chord.Y - bow.Y * chord.X) / span
+
+
+def flattened(edge):
+    """A curve DXF has no arc for, as the points of short straight hops."""
+    walk = GCPnts_QuasiUniformDeflection(BRepAdaptor_Curve(edge.wrapped), CURVE_DEFLECTION)
+    points = [Vector(walk.Value(step)) for step in range(1, walk.NbPoints() + 1)]
+    start = edge @ 0
+    # The curve underneath an edge can run against the edge itself.
+    if (points[0] - start).length > (points[-1] - start).length:
+        points.reverse()
+    return [(point.X, point.Y, 0.0) for point in points[:-1]]
+
+
+def chained_edges(wire):
+    """The wire's edges, each one running from where the last one ended."""
+    remaining = list(wire.edges())
+    chain, flipped = [remaining.pop()], False
+    while remaining:
+        tail = chain[-1] @ 1
+        for index, edge in enumerate(remaining):
+            if (edge @ 0 - tail).length <= CONTOUR_GAP:
+                chain.append(remaining.pop(index))
+                break
+            if (edge @ 1 - tail).length <= CONTOUR_GAP:
+                chain.append(remaining.pop(index).reversed())
+                break
+        else:
+            if flipped:
+                gap = min(
+                    min((edge @ 0 - tail).length, (edge @ 1 - tail).length) for edge in remaining
+                )
+                raise ValueError(
+                    f"geometry needs review: a contour is not one loop (gap {gap:g} mm)"
+                )
+            # An open contour, begun somewhere in the middle: walk the way back.
+            chain = [edge.reversed() for edge in reversed(chain)]
+            flipped = True
+    return chain
+
+
+def contour_points(wire):
+    """A contour as polyline vertices, each holding the bulge of its own hop."""
+    points = []
+    for edge in chained_edges(wire):
+        start = edge @ 0
+        if edge.geom_type == GeomType.LINE:
+            points.append((start.X, start.Y, 0.0))
+        elif edge.geom_type == GeomType.CIRCLE:
+            points.append((start.X, start.Y, bulge(edge)))
+        else:
+            points.extend(flattened(edge))
+    return points
+
+
+def add_contour(space, wire, layer):
+    """Draw a contour as one entity: a circle, or a polyline that bulges."""
+    edges = wire.edges()
+    if len(edges) == 1 and edges[0].geom_type == GeomType.CIRCLE and wire.is_closed:
+        center = edges[0].arc_center
+        space.add_circle((center.X, center.Y), edges[0].radius, dxfattribs={"layer": layer})
+        return
+    space.add_lwpolyline(
+        contour_points(wire),
+        format="xyb",
+        close=wire.is_closed,
+        dxfattribs={"layer": layer},
+    )
+
+
+def panel_dxf(layers, colors, label, text_height):
+    """The panel as a DXF drawing: one entity per contour, so that CAM
+    software reads a cut as a single path instead of loose segments."""
+    document = ezdxf.new(dxfversion=DXF_VERSION, units=MM)
+    space = document.modelspace()
+    for name, wires in layers.items():
+        add_layer(document, name, layer_color(name, colors))
+        for wire in wires:
+            add_contour(space, wire, name)
+    if label is not None:
+        add_layer(document, "ANNOTATION", colors["ANNOTATION"])
+        space.add_mtext(
+            label,
+            dxfattribs={
+                "layer": "ANNOTATION",
+                "char_height": text_height,
+                "attachment_point": MTEXT_TOP_LEFT,
+                # Under the part, where it cannot cover a cut.
+                "insert": (0.0, -text_height / 2),
+            },
+        )
+    drawing = StringIO()
+    document.write(drawing)
+    return drawing.getvalue().encode()
 
 
 def listing_order(entry):
@@ -347,10 +487,8 @@ def listing_order(entry):
 
 def sheet_color(layer, colors):
     """The color a layer is drawn in on the overview sheet."""
-    color = colors.get(layer)
-    if color is not None:
-        return f"#{color[1]:06X}"
-    return SHEET_POCKET if layer.startswith("POCKET") else SHEET_PLAIN
+    color = layer_color(layer, colors)
+    return f"#{color[1]:06X}" if color is not None else SHEET_PLAIN
 
 
 def extent(wires):
@@ -387,7 +525,7 @@ def parts_sheet(parts, colors, title):
     boxes = [
         (
             extent([wire for wires in layers.values() for wire in wires]),
-            extent(layers["CUT_OUTSIDE"]),
+            extent(layers["EXTERNAL"]),
         )
         for _, layers in parts
     ]
@@ -418,18 +556,14 @@ def parts_sheet(parts, colors, title):
             f"{len(parts)} parts, {panels} panels</text>"
         ),
     ]
-    key = SHEET_WIDTH - SHEET_MARGIN - 330
-    for name, layer in (
-        ("Outside", "CUT_OUTSIDE"),
-        ("Through", "CUT_INSIDE"),
-        ("Pocket", "POCKET"),
-    ):
+    key = SHEET_WIDTH - SHEET_MARGIN - SHEET_KEY_STEP * 4 + 56
+    for layer in ("EXTERNAL", "INTERNAL", "POCKET", "DRILL"):
         out.append(
             f'<line x1="{key}" y1="70" x2="{key + 26}" y2="70" '
             f'stroke="{sheet_color(layer, colors)}" stroke-width="3"/>'
-            f'<text x="{key + 34}" y="76" fill="{SHEET_MUTED}" font-size="18">{name}</text>'
+            f'<text x="{key + 34}" y="76" fill="{SHEET_MUTED}" font-size="18">{layer}</text>'
         )
-        key += 110
+        key += SHEET_KEY_STEP
 
     for index, ((entry, layers), (drawn, panel)) in enumerate(zip(parts, boxes)):
         column, row = index % SHEET_COLUMNS, index // SHEET_COLUMNS
@@ -486,16 +620,49 @@ def main():
         help="Allow distinct parts with the same name by adding numeric filename suffixes.",
     )
     parser.add_argument(
-        "--outside-color",
+        "--external-color",
         choices=list(COLORS),
-        default=OUTSIDE_COLOR,
-        help="Color of the CUT_OUTSIDE layer. Default: %(default)s",
+        default=EXTERNAL_COLOR,
+        help="Color of the EXTERNAL layer, the outside profile. Default: %(default)s",
     )
     parser.add_argument(
-        "--inside-color",
+        "--internal-color",
         choices=list(COLORS),
-        default=INSIDE_COLOR,
-        help="Color of the CUT_INSIDE layer of through-cuts. Default: %(default)s",
+        default=INTERNAL_COLOR,
+        help="Color of the INTERNAL layer of through-cuts. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--pocket-color",
+        choices=list(COLORS),
+        default=POCKET_COLOR,
+        help="Color of the POCKET layers. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--drill-color",
+        choices=list(COLORS),
+        default=DRILL_COLOR,
+        help="Color of the DRILL layer of round holes. Default: %(default)s",
+    )
+    parser.add_argument(
+        "--drill-diameter",
+        type=float,
+        default=DRILL_DIAMETER,
+        metavar="MM",
+        help="Put round through-holes up to this diameter on the DRILL layer "
+        "instead of INTERNAL. 0 leaves every opening on INTERNAL. "
+        "Default: %(default)s",
+    )
+    parser.add_argument(
+        "--no-annotation",
+        action="store_true",
+        help="Leave out the ANNOTATION label that names each part in its DXF.",
+    )
+    parser.add_argument(
+        "--text-height",
+        type=float,
+        default=TEXT_HEIGHT,
+        metavar="MM",
+        help="Height of the annotation text. Default: %(default)s",
     )
     parser.add_argument(
         "--no-sheet",
@@ -513,19 +680,31 @@ def main():
     )
     args = parser.parse_args()
     colors = {
-        "CUT_OUTSIDE": COLORS[args.outside_color],
-        "CUT_INSIDE": COLORS[args.inside_color],
+        "EXTERNAL": COLORS[args.external_color],
+        "INTERNAL": COLORS[args.internal_color],
+        "POCKET": COLORS[args.pocket_color],
+        "DRILL": COLORS[args.drill_color],
+        "ANNOTATION": COLORS[ANNOTATION_COLOR],
     }
     try:
-        if args.pocket_overrun < 0:
-            raise ValueError("--pocket-overrun cannot be negative")
+        for name, value in (
+            ("--pocket-overrun", args.pocket_overrun),
+            ("--drill-diameter", args.drill_diameter),
+            ("--text-height", args.text_height),
+        ):
+            if value < 0:
+                raise ValueError(f"{name} cannot be negative")
+        if args.text_height == 0 and not args.no_annotation:
+            raise ValueError("--text-height 0 draws nothing; use --no-annotation")
         files = {}
         used_names = set()
         manifest = []
         drawings = []
         for panel, source in input_panels(args.step):
             try:
-                layers, thickness = panel_layers(panel.solid, args.pocket_overrun)
+                layers, thickness = panel_layers(
+                    panel.solid, args.pocket_overrun, args.drill_diameter
+                )
             except ValueError as error:
                 raise ValueError(f"{panel.label}: {error}") from error
             stem = filename_stem(panel.label)
@@ -553,13 +732,10 @@ def main():
                 manifest[-1]["source"] = source
             if args.out:
                 drawings.append((manifest[-1], layers))
-                exporter = ExportDXF(unit=Unit.MM)
-                for name, wires in layers.items():
-                    add_layer(exporter, name, colors.get(name))
-                    exporter.add_shape(wires, layer=name)
-                buffer = BytesIO()
-                exporter.write(buffer)
-                files[filename] = buffer.getvalue()
+                label = None
+                if not args.no_annotation:
+                    label = f"{stem}\\P{panel.quantity}x  {thickness:g} mm"
+                files[filename] = panel_dxf(layers, colors, label, args.text_height)
         if not manifest:
             raise ValueError("No parts with a CNC__ or CNC- label were found")
         report = json.dumps(manifest, indent=2)
