@@ -37,12 +37,18 @@ If two selected STEP definitions or ZIP entries would get the same filename, giv
 
 | Layer | Color | Geometry |
 |---|---|---|
-| `CUT_OUTSIDE` | Yellow | Outside profile |
-| `CUT_INSIDE` | Green | Openings all the way through the panel |
-| `POCKET_6MM` | - | Example flat-bottom pocket, 6 mm from the machining face |
-| `POCKET_OPEN_8MM` | - | Example 8 mm-deep pocket that runs out to the outside profile |
+| `EXTERNAL` | Green (3) | Outside profile |
+| `INTERNAL` | Yellow (2) | Openings all the way through the panel |
+| `DRILL` | Magenta (6) | Round through-holes up to `--drill-diameter`, 20 mm by default |
+| `POCKET_6MM` | Orange (30) | Example flat-bottom pocket, 6 mm from the machining face |
+| `POCKET_OPEN_8MM` | Orange (30) | Example 8 mm-deep pocket that runs out to the outside profile |
+| `ANNOTATION` | Red (1) | A note under the part, naming it with its quantity and thickness |
 
-Layer colors are written as both an AutoCAD Color Index and a true color, so CAM software reading either form shows the same color. Use `--outside-color` and `--inside-color` to pick others, or `none` to leave a layer at the viewer default.
+The layer names and colors follow the convention a joinery shop hands out with its own DXFs, so the drawings arrive ready to machine instead of needing to be relayered first. The pocket depth stays in the layer name rather than moving into a note. Each color is written as both an AutoCAD Color Index and a true color, so CAM software reading either form shows the same color. Use `--external-color`, `--internal-color`, `--pocket-color` and `--drill-color` to pick others, or `none` to leave a layer at the viewer default. `--drill-diameter 0` keeps every opening on `INTERNAL`, `--no-annotation` leaves out the note, and `--text-height` sets its size.
+
+The DXFs are written as R2018, the newest release, in millimetres.
+
+Every contour is a single closed entity: one `LWPOLYLINE` whose arcs are carried as bulges, or a `CIRCLE` where the contour is one. CAM software selects a cut in one click instead of picking up loose line and arc segments. A curve that DXF has no arc for, such as a spline, becomes straight hops that stay within 0.01 mm of the real one.
 
 The converter handles flat, single-solid panels with straight through-cuts and constant-depth pockets from one face. The drawing is oriented as seen from the pocket entry face. DXF layers describe geometry and depth. Your CAM setup supplies tools and toolpaths.
 
